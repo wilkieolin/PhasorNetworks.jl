@@ -102,6 +102,7 @@ include("test_fpe_resonator.jl")
 include("test_hill_emission.jl")
 include("test_device_card.jl")
 include("test_attend.jl")
+include("test_kwarg_specialization.jl")
 
 @testset "PhasorNetworks.jl" begin
     # Backend abstraction tests — self-contained @testset, just include it.
@@ -152,4 +153,5 @@ include("test_attend.jl")
     hill_emission_tests()
     device_card_tests()
     attend_cross_tests()
+    kwarg_specialization_tests()
 end
