@@ -2112,7 +2112,9 @@ Phasor QKV Attention
 """
 
 
-function score_scale(scores::AbstractArray{<:Real,3}; scale::AbstractVector{<:Real})
+function score_scale(scores::AbstractArray{<:Real,3}; scale::AbstractVector)
+    # `scale` is annotated without a `{<:Real}` parameter on purpose: an inline UnionAll on a
+    # keyword is rebuilt on every call, and Zygote then compiles a new pullback per call (X13).
     #this function takes interference scores on [-1,1] of shape (Lq, Lk, B)
     # and exponentially scales them, normalising by the number of keys Lk
     d_k = size(scores,2)
