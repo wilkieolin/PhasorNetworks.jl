@@ -1,4 +1,12 @@
 """
+    CTA_EPS
+
+Default smooth floor ε of `complex_to_angle`'s pullback, `dz = ȳ·i·z/(π(|z|²+ε²))`
+(see the comment above its `rrule`).
+"""
+const CTA_EPS = 1.0f-6
+
+"""
     angle_to_complex(x::AbstractArray)
 
 Convert an array of angles (in units of π radians) to complex numbers on the unit circle.
@@ -30,17 +38,23 @@ function ChainRulesCore.rrule(::typeof(angle_to_complex), x::AbstractArray)
 end
 
 """
-    complex_to_angle(x::AbstractArray)
+    complex_to_angle(x::AbstractArray; eps = $(CTA_EPS), threshold = nothing)
 
 Convert an array of complex numbers to their angles in units of π radians.
 
 # Arguments
 - `x::AbstractArray`: Array of complex numbers
 
+# Keywords (backward pass only; the forward value does not depend on them)
+- `eps::Real`: smooth denominator floor of the pullback,
+  `dz = ȳ · i·z / (π (|z|² + eps²))`. Default `CTA_EPS` = $(CTA_EPS).
+- `threshold`: deprecated. When given, the pre-X16 hard gate is applied instead
+  (cotangent zeroed where `|z| < threshold`), with a deprecation warning.
+
 # Returns
 - Array of angles in units of π radians, in range [-1, 1]
 """
-function complex_to_angle(x::AbstractArray)
+function complex_to_angle(x::AbstractArray; eps::Real = CTA_EPS, threshold = nothing)
     return Phase.(angle.(x) ./ pi_f32)
 end
 
@@ -55,42 +69,56 @@ end
 #
 #   dz = ȳ · (-b + i·a) / (π · |z|²) = ȳ · (i · z) / (π · |z|²)
 #
-# Near-origin gradient gate. The backward `dz = ȳ · i·z / (π · |z|²)` blows up as
-# |z| → 0 (the `1/|z|²` singularity). In the SSM/ODE views a phasor sum can cancel
-# to |z| ≈ 1e-9 — the exact `k = λ+iω`, magnitude-and-phase behaviour of those
-# views is *derived* and must be kept, and it converges to the 2D solution only in
-# **phase** (leakage has no 2D analogue), so near-origin magnitudes are intrinsic
-# and not directly fixable by a magnitude offset like bias. But a phasor that has
-# collapsed to the origin carries no useful phase — its angle is undefined/noise —
-# so its gradient contributes nothing meaningful downstream. We therefore **gate**
-# (zero) the cotangent for `|z| < threshold`. This caps `max|dz|` at
-# `≈ |ȳ|/(π·threshold)` (from elements just above the gate) and removes the NaN,
-# with the forward pass completely unchanged (parity-safe). The old 1e-10 gate was
-# far too small to protect against ~1e-9 cancellations; `threshold = 1e-3`
-# (|z| ≳ 1e-3) gates only genuinely-collapsed phasors, leaving normal O(1)-magnitude
-# signals untouched. `threshold` is tunable per call if a different floor is needed.
+# Near-origin behaviour (X16, 2026-12-28). The exact cotangent grows as 1/(π|z|).
+# From ae00ded (2026-07) to X16 it was hard-gated to zero for |z| < 1e-3, which
+# stopped NaNs when an attention sum cancelled to |z| ≈ 1e-9, but also removed
+# real gradient: on trained keyword SSMs ~0.9 % of the input layer's states sit
+# in 1e-5 ≤ |z| < 1e-3 and finite differences confirm their gradient (input-weight
+# gradient cosine to exact BPTT fell to 0.80–0.98). The pullback now uses a smooth
+# floor,
+#
+#   dz = ȳ · i·z / (π · (|z|² + ε²)),
+#
+# which equals the exact derivative to relative error ε²/|z|², is bounded by
+# |ȳ|/(2π·ε) (the maximum, at |z| = ε), and returns 0 (not NaN) at z = 0.
+# ε = CTA_EPS was chosen by measurement (arc_experiments X16). `eps` is tunable
+# per call; `threshold` restores the old gate (deprecated).
 #
 # Debug probe (off by default): when `_cta_probe[]` holds a Vector, each backward
-# appends `(min|z|, max|dz|)` — the singularity source and its capped gradient.
+# appends `(min|z|, max|dz|)` — the singularity source and its gradient.
 # Zero cost when unset; arm it around a single layer's forward+backward to attribute
 # the numbers to that layer.
 const _cta_probe = Ref{Union{Nothing, Vector{Tuple{Float32,Float32}}}}(nothing)
 
 function ChainRulesCore.rrule(::typeof(complex_to_angle), x::AbstractArray;
-                              threshold::Real = 1.0f-3)
+                              eps::Real = CTA_EPS, threshold = nothing)
     y = complex_to_angle(x)
-    th2 = Float32(threshold)^2
     r2 = abs2.(real.(x)) .+ abs2.(imag.(x))
 
+    if threshold !== nothing
+        @warn "`complex_to_angle(x; threshold)` is deprecated: it restores the pre-X16 hard gradient gate " *
+              "(cotangent zeroed where |z| < threshold). The default pullback is the smooth floor " *
+              "ȳ·i·z/(π(|z|²+eps²)); pass `eps` instead." maxlog = 1
+        th2 = Float32(threshold)^2
+        function complex_to_angle_gate_pullback(ȳ_)
+            ȳf = Float32.(unthunk(ȳ_))
+            active = r2 .> th2
+            dz_active = ȳf .* (1.0f0im) .* x ./ (pi_f32 .* max.(r2, th2))
+            dz = ifelse.(active, dz_active, zero(eltype(x)))
+            _cta_probe[] !== nothing &&
+                push!(_cta_probe[], (Float32(sqrt(minimum(r2))), Float32(maximum(abs.(dz)))))
+            return (NoTangent(), dz)
+        end
+        return y, complex_to_angle_gate_pullback
+    end
+
+    e2 = Float32(eps)^2
     function complex_to_angle_pullback(ȳ_)
         ȳ = unthunk(ȳ_)
         # ȳ may be a Phase array (Real subtype); coerce to Float32 for arithmetic.
         ȳf = Float32.(ȳ)
-        active = r2 .> th2                      # gate: only |z| ≥ threshold get gradient
-        safe_r2 = max.(r2, th2)                 # denominator floor (bounds |dz|)
-        # dz = ȳ · i·z / (π · |z|²)  for active; 0 (gated) otherwise.
-        dz_active = ȳf .* (1.0f0im) .* x ./ (pi_f32 .* safe_r2)
-        dz = ifelse.(active, dz_active, zero(eltype(x)))
+        # dz = ȳ · i·z / (π · (|z|² + ε²)): exact to ε²/|z|², bounded, 0 at z = 0.
+        dz = ȳf .* (1.0f0im) .* x ./ (pi_f32 .* (r2 .+ e2))
         if _cta_probe[] !== nothing
             push!(_cta_probe[], (Float32(sqrt(minimum(r2))), Float32(maximum(abs.(dz)))))
         end
